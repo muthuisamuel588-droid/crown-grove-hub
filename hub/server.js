@@ -87,6 +87,17 @@ async function createHub(options = {}) {
     }).catch(e => res.status(500).json({ error: e.message }));
   }
 
+  function validLanUrl(value) {
+    const raw = String(value || '').trim();
+    if (!raw || raw.length > 200) return '';
+    try {
+      const u = new URL(raw);
+      return ['http:', 'https:'].includes(u.protocol) ? raw : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
   // ─── HEALTH & COMPANY AUTH ──────────────────────────────────────────────────
 
   app.get('/api/health', (req, res) => {
@@ -174,6 +185,7 @@ async function createHub(options = {}) {
       activated_until: s.activated_until || null,
       apk_paired: s.apk_paired || {},
       version: s.version || null,
+      lan_url: s.lan_url || null,
       last_seen: s.last_seen || null,
       created_at: s.created_at
     }));
@@ -350,6 +362,8 @@ async function createHub(options = {}) {
     req.shop.last_seen = new Date().toISOString();
     req.shop.license_status = (req.body && req.body.license_status) || req.shop.license_status;
     if (req.body && req.body.version) req.shop.version = String(req.body.version);
+    const ackLanUrl = validLanUrl(req.body && req.body.lan_url);
+    if (ackLanUrl) req.shop.lan_url = ackLanUrl;
     if (!req.shop.devices[req.deviceId]) req.shop.devices[req.deviceId] = { first_seen: new Date().toISOString() };
     req.shop.devices[req.deviceId].last_seen = new Date().toISOString();
     const publicKey = options.publicKey || process.env.POS_PUBLIC_KEY ||
@@ -387,6 +401,8 @@ async function createHub(options = {}) {
       ackUpTo = Math.max(ackUpTo, Number(ev.id || 0));
     }
     req.shop.last_seen = new Date().toISOString();
+    const syncLanUrl = validLanUrl(req.body && req.body.lan_url);
+    if (syncLanUrl) req.shop.lan_url = syncLanUrl;
     await store.set('shop:' + req.shop.install_id, req.shop);
     res.json({ ok: true, ack_up_to: ackUpTo, received: events.length });
   });
@@ -395,6 +411,77 @@ async function createHub(options = {}) {
     const updates = (await store.list('update:')).map(r => r.value).reverse();
     const selected = updates.find(u => u.rollout_percent >= 100) || null;
     res.json({ update: selected });
+  });
+
+  // ─── SHOP SWITCHING (Admin / System across both shops) ──────────────────────
+  // Only branch identity and LAN address are shared between shops. The hub
+  // issues single-use, short-lived tickets so the target shop can confirm the
+  // user was authorised by the shop they came from.
+
+  const SWITCH_TICKET_TTL_MS = 2 * 60 * 1000;
+
+  app.get('/api/pos/shops', requireDevice, async (req, res) => {
+    const shops = (await store.list('shop:')).map(r => r.value).map(s => ({
+      install_id: s.install_id,
+      branch_id: s.branch_id,
+      branch_name: s.branch_name,
+      lan_url: s.lan_url || null,
+      license_status: s.license_status || 'awaiting_activation'
+    }));
+    res.json({ shops });
+  });
+
+  app.post('/api/pos/switch-ticket', requireDevice, async (req, res) => {
+    try {
+      const username = String((req.body && req.body.username) || '').trim();
+      const toBranchId = String((req.body && req.body.to_branch_id) || '').trim();
+      if (!username || username.length > 100) return res.status(400).json({ error: 'Username required' });
+      if (!toBranchId) return res.status(400).json({ error: 'Target branch required' });
+      const shops = (await store.list('shop:')).map(r => r.value);
+      const target = shops.find(s => s.branch_id === toBranchId && s.install_id !== req.shop.install_id);
+      if (!target) return res.status(404).json({ error: 'Target shop not found' });
+      if (!target.lan_url) return res.status(400).json({ error: 'Target shop has not reported its LAN address yet' });
+      const ticket = crypto.randomBytes(24).toString('hex');
+      const now = Date.now();
+      await store.set('switch:' + ticket, {
+        ticket,
+        username,
+        from_install_id: req.shop.install_id,
+        from_branch_id: req.shop.branch_id,
+        to_install_id: target.install_id,
+        to_branch_id: target.branch_id,
+        issued_at: new Date(now).toISOString(),
+        expires_at: now + SWITCH_TICKET_TTL_MS,
+        redeemed_at: null
+      });
+      await audit(req.shop.branch_id, 'SHOP_SWITCH_TICKET', target.install_id,
+        `${username}: ${req.shop.branch_id} -> ${target.branch_id}`);
+      res.status(201).json({
+        ticket,
+        url: target.lan_url,
+        branch_id: target.branch_id,
+        branch_name: target.branch_name
+      });
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post('/api/pos/switch-ticket/redeem', requireDevice, async (req, res) => {
+    try {
+      const ticket = String((req.body && req.body.ticket) || '').trim();
+      if (!/^[a-f0-9]{48}$/.test(ticket)) return res.status(400).json({ error: 'Invalid switch ticket' });
+      const rec = await store.get('switch:' + ticket, null);
+      const now = Date.now();
+      if (!rec || rec.to_install_id !== req.shop.install_id || rec.redeemed_at || !rec.expires_at || rec.expires_at <= now) {
+        return res.status(400).json({ error: 'Invalid, expired or already used switch ticket' });
+      }
+      rec.redeemed_at = new Date(now).toISOString();
+      await store.set('switch:' + ticket, rec);
+      res.json({ username: rec.username, from_branch_id: rec.from_branch_id, to_branch_id: rec.to_branch_id });
+    } catch (e) {
+      res.status(500).json({ error: e.message });
+    }
   });
 
   // Company dashboard (static HTML)
