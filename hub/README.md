@@ -1,9 +1,22 @@
 # Crown and Grove Hub
 
-Company-side control plane for the Lorraine Traders POS ecosystem. Deployed on
-Render (Node Web Service + Managed PostgreSQL). The shop PCs and Android APKs
-make **outbound-only HTTPS** requests; no shop needs an open inbound port or a
-Cloudflare tunnel.
+Company-side control plane for the Lorraine Traders POS ecosystem. The web
+service is deployed on Render (Node Web Service), and the hub database is
+Supabase PostgreSQL connected through the IPv4 Supavisor session pooler
+(`DATABASE_URL`). The shop PCs and Android APKs make **outbound-only HTTPS**
+requests; no shop needs an open inbound port or a Cloudflare tunnel.
+
+### Database connection (Supabase)
+
+Use the Supabase **Session pooler** connection string, not the direct
+`db.<project-ref>.supabase.co` host (that host is IPv6-only and fails from
+networks without global IPv6, including many local machines and Render):
+
+```
+postgresql://postgres.<project-ref>:<url-encoded-db-password>@aws-0-<region>.pooler.supabase.com:5432/postgres
+```
+
+The hub creates its `public.hub_kv` table on first boot. SSL is required.
 
 ## Authority
 

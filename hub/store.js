@@ -1,8 +1,10 @@
 // Persistence for the Crown and Grove hub.
 //
-// On Render, DATABASE_URL points to Managed PostgreSQL and every record lives
-// in a single hub_kv table (key text primary key, value jsonb). For local runs
-// and automated tests, the same interface uses an atomic JSON file.
+// On Render, DATABASE_URL points to Supabase PostgreSQL (session pooler) and
+// every record lives in a single hub_kv table (key text primary key,
+// value jsonb). For local runs and automated tests, the same interface uses an
+// atomic JSON file. Always use the Supabase pooler hostname (IPv4); the direct
+// db.<ref>.supabase.co hostname is IPv6-only.
 
 const fs = require('fs');
 const path = require('path');
