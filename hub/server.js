@@ -1,0 +1,358 @@
+// Crown and Grove Hub (Render Web Service + Managed PostgreSQL).
+//
+// This is the company-controlled side of the Lorraine Traders POS ecosystem:
+//  - Company ID + MFA (TOTP) for every activation, renewal, suspension,
+//    revocation, APK pairing, update release and maintenance action.
+//  - Signed, Install-ID-bound activation commands delivered by outbound polling.
+//  - Append-only roll-up ledger (sales, expenses, salaries, profit) under each
+//    branch name. No products, prices, stock or staff details are stored here.
+//  - Signed update manifests with staged rollout.
+
+const express = require('express');
+const crypto = require('crypto');
+const path = require('path');
+const fs = require('fs');
+const { signEntitlement, verifyEntitlement, ACTIONS } = require('../activation');
+const { createStore } = require('./store');
+const { createCompanyAuth } = require('./company-auth');
+
+const PORT = process.env.PORT || 4100;
+const COMPANY_KEY_FILE = process.env.COMPANY_PRIVATE_KEY_FILE || path.join(__dirname, '..', 'company-private.key.json');
+
+function loadCompanyPrivateKey() {
+  if (process.env.COMPANY_PRIVATE_KEY) return process.env.COMPANY_PRIVATE_KEY.trim();
+  const raw = fs.readFileSync(COMPANY_KEY_FILE, 'utf8');
+  const parsed = JSON.parse(raw);
+  return parsed.private_key_base64 || raw.trim();
+}
+
+async function createHub(options = {}) {
+  const store = options.store || createStore(options);
+  const companyAuth = options.companyAuth || createCompanyAuth(store);
+  const privateKey = options.privateKey || loadCompanyPrivateKey();
+  await store.init();
+
+  const app = express();
+  app.use(express.json({ limit: '2mb' }));
+
+  async function nextSeq(name) {
+    const n = Number(await store.get('seq:' + name, 0)) + 1;
+    await store.set('seq:' + name, n);
+    return n;
+  }
+  async function audit(actor, action, target, detail) {
+    const id = await nextSeq('audit');
+    await store.set(`audit:${String(id).padStart(10, '0')}`, {
+      id, actor, action, target, detail, created_at: new Date().toISOString()
+    });
+  }
+
+  async function issueCommand(installId, action, extra = {}, actor = 'company') {
+    if (!ACTIONS.includes(action)) throw new Error('Unknown command action');
+    const shop = await store.get('shop:' + installId, null);
+    if (!shop) throw new Error('Shop Install ID not registered');
+    const seq = await nextSeq('cmd');
+    const token = signEntitlement(privateKey, Object.assign({
+      action,
+      install_id: installId,
+      days: 30
+    }, extra));
+    const cmd = {
+      id: seq,
+      install_id: installId,
+      action,
+      token,
+      issued_by: actor,
+      created_at: new Date().toISOString(),
+      acked_at: null,
+      ack_ok: null,
+      ack_error: null
+    };
+    await store.set(`cmd:${String(seq).padStart(10, '0')}`, cmd);
+    await audit(actor, action, installId, extra.device_id ? `device=${extra.device_id}` : '30-day entitlement');
+    return cmd;
+  }
+
+  function requireDevice(req, res, next) {
+    const token = String(req.headers['x-pos-token'] || '');
+    const installId = String(req.headers['x-install-id'] || '');
+    if (!token || !installId) return res.status(401).json({ error: 'Device token and Install ID required' });
+    store.get('shop:' + installId).then(shop => {
+      if (!shop || shop.hub_token !== token) return res.status(401).json({ error: 'Unknown device' });
+      req.shop = shop;
+      req.deviceId = String(req.headers['x-device-id'] || 'pc');
+      next();
+    }).catch(e => res.status(500).json({ error: e.message }));
+  }
+
+  // ─── HEALTH & COMPANY AUTH ──────────────────────────────────────────────────
+
+  app.get('/api/health', (req, res) => {
+    res.json({ ok: true, service: 'crown-grove-hub', backend: store.backend, time: new Date().toISOString() });
+  });
+
+  app.post('/api/company/setup', async (req, res) => {
+    const info = await companyAuth.setupInfo(req.body && req.body.user_id, req.body && req.body.password);
+    if (!info) return res.status(401).json({ error: 'Invalid company ID or password' });
+    res.json(info);
+  });
+
+  app.post('/api/company/login', async (req, res) => {
+    const session = await companyAuth.login(req.body && req.body.user_id, req.body && req.body.password, req.body && req.body.totp);
+    if (!session) return res.status(401).json({ error: 'Invalid company ID, password or MFA code' });
+    await audit(session.user_id, 'COMPANY_LOGIN', 'hub', 'MFA verified');
+    res.json(session);
+  });
+
+  // ─── COMPANY: SHOPS & ACTIVATION ────────────────────────────────────────────
+
+  app.get('/api/company/shops', companyAuth.requireCompany, async (req, res) => {
+    const rows = await store.list('shop:');
+    const shops = rows.map(r => r.value).map(s => ({
+      install_id: s.install_id,
+      branch_id: s.branch_id,
+      branch_name: s.branch_name,
+      devices: s.devices,
+      license_status: s.license_status || 'awaiting_activation',
+      activated_until: s.activated_until || null,
+      apk_paired: s.apk_paired || {},
+      version: s.version || null,
+      last_seen: s.last_seen || null,
+      created_at: s.created_at
+    }));
+    res.json(shops);
+  });
+
+  app.post('/api/company/shops', companyAuth.requireCompany, async (req, res) => {
+    const installId = String((req.body && req.body.install_id || '').trim());
+    const branchId = String((req.body && req.body.branch_id || 'branch-1').trim());
+    const branchName = String((req.body && req.body.branch_name || branchId).trim());
+    if (!/^[a-f0-9]{16}$/.test(installId)) return res.status(400).json({ error: 'Install ID must be 16 hex characters' });
+    const existing = await store.get('shop:' + installId, null);
+    if (existing) return res.status(409).json({ error: 'Install ID already registered', shop: existing });
+    const shop = {
+      install_id: installId,
+      branch_id: branchId,
+      branch_name: branchName,
+      hub_token: crypto.randomBytes(24).toString('hex'),
+      devices: {},
+      license_status: 'awaiting_activation',
+      activated_until: null,
+      apk_paired: {},
+      version: null,
+      last_seen: null,
+      created_at: new Date().toISOString()
+    };
+    await store.set('shop:' + installId, shop);
+    await audit(req.company.user_id, 'SHOP_REGISTERED', installId, `${branchId} / ${branchName}`);
+    res.status(201).json(shop);
+  });
+
+  app.put('/api/company/shops/:installId', companyAuth.requireCompany, async (req, res) => {
+    const shop = await store.get('shop:' + req.params.installId, null);
+    if (!shop) return res.status(404).json({ error: 'Shop not found' });
+    if (req.body.branch_name) shop.branch_name = String(req.body.branch_name).trim();
+    if (req.body.branch_id) shop.branch_id = String(req.body.branch_id).trim();
+    await store.set('shop:' + shop.install_id, shop);
+    await audit(req.company.user_id, 'SHOP_UPDATED', shop.install_id, `${shop.branch_id} / ${shop.branch_name}`);
+    res.json(shop);
+  });
+
+  for (const action of ['ACTIVATE', 'RENEW', 'SUSPEND', 'REVOKE', 'PAIR_APK']) {
+    app.post('/api/company/shops/:installId/' + action.toLowerCase(), companyAuth.requireCompany, async (req, res) => {
+      try {
+        const extra = {};
+        if (req.body && req.body.device_id) extra.device_id = String(req.body.device_id);
+        if (req.body && req.body.days) extra.days = Number(req.body.days);
+        if (action === 'PAIR_APK' && !extra.device_id) extra.device_id = 'apk-' + crypto.randomBytes(4).toString('hex');
+        const cmd = await issueCommand(req.params.installId, action, extra, req.company.user_id);
+        res.status(201).json({ ok: true, command_id: cmd.id, action, token: cmd.token });
+      } catch (e) {
+        res.status(400).json({ error: e.message });
+      }
+    });
+  }
+
+  app.get('/api/company/commands', companyAuth.requireCompany, async (req, res) => {
+    const rows = await store.list('cmd:');
+    res.json(rows.map(r => r.value).reverse().slice(0, 200));
+  });
+
+  app.get('/api/company/audit', companyAuth.requireCompany, async (req, res) => {
+    const rows = await store.list('audit:');
+    res.json(rows.map(r => r.value).reverse().slice(0, 200));
+  });
+
+  // ─── COMPANY: ROLL-UP LEDGER & DASHBOARD ────────────────────────────────────
+
+  app.get('/api/company/ledger', companyAuth.requireCompany, async (req, res) => {
+    const events = (await store.list('event:')).map(r => r.value);
+    const shops = (await store.list('shop:')).map(r => r.value);
+    const branches = {};
+    for (const s of shops) {
+      branches[s.branch_id] = {
+        branch_id: s.branch_id,
+        branch_name: s.branch_name,
+        sales: 0, cash: 0, mpesa: 0, expenses: 0, salaries: 0, profit: 0,
+        event_count: 0
+      };
+    }
+    for (const ev of events) {
+      const b = branches[ev.branch_id] || (branches[ev.branch_id] = {
+        branch_id: ev.branch_id, branch_name: ev.branch_id,
+        sales: 0, cash: 0, mpesa: 0, expenses: 0, salaries: 0, profit: 0, event_count: 0
+      });
+      const p = ev.payload || {};
+      b.event_count++;
+      if (ev.event_type === 'sale') {
+        b.sales += Number(p.total || 0);
+        for (const t of (p.payments || [])) {
+          if (t.method === 'cash') b.cash += Number(t.amount || 0);
+          if (t.method === 'mpesa') b.mpesa += Number(t.amount || 0);
+        }
+      } else if (ev.event_type === 'expense') {
+        b.expenses += Number(p.amount || 0);
+      } else if (ev.event_type === 'expense_void') {
+        b.expenses -= Number(p.amount || 0);
+      } else if (ev.event_type === 'salary') {
+        b.salaries += Number(p.amount || 0);
+      } else if (ev.event_type === 'salary_void') {
+        b.salaries -= Number(p.amount || 0);
+      }
+    }
+    const branchList = Object.values(branches);
+    for (const b of branchList) b.profit = b.sales - b.expenses - b.salaries;
+    res.json({
+      branches: branchList,
+      totals: {
+        sales: branchList.reduce((s, b) => s + b.sales, 0),
+        cash: branchList.reduce((s, b) => s + b.cash, 0),
+        mpesa: branchList.reduce((s, b) => s + b.mpesa, 0),
+        expenses: branchList.reduce((s, b) => s + b.expenses, 0),
+        salaries: branchList.reduce((s, b) => s + b.salaries, 0),
+        profit: branchList.reduce((s, b) => s + b.profit, 0)
+      },
+      // Only financial roll-up fields leave a branch: no staff names, product
+      // names, prices, stock levels or customer details.
+      recent_events: events.reverse().slice(0, 100).map(ev => ({
+        id: ev.id,
+        branch_id: ev.branch_id,
+        event_type: ev.event_type,
+        amount: Number((ev.payload || {}).total || (ev.payload || {}).amount || 0),
+        created_at: ev.created_at
+      }))
+    });
+  });
+
+  // ─── COMPANY: SIGNED UPDATE MANIFESTS ───────────────────────────────────────
+
+  app.post('/api/company/updates', companyAuth.requireCompany, async (req, res) => {
+    const { version, filename, sha256, size, notes, rollout_percent } = req.body || {};
+    if (!version || !/^[A-Za-z0-9._-]{1,40}$/.test(String(version))) return res.status(400).json({ error: 'Invalid version' });
+    if (!sha256 || !/^[a-f0-9]{64}$/i.test(String(sha256))) return res.status(400).json({ error: 'Package SHA256 required' });
+    const signature = crypto.sign(null,
+      Buffer.from(`CROWN-GROVE-UPDATE|${version}|${filename || ''}|${sha256}|${size || 0}`, 'utf8'),
+      crypto.createPrivateKey({ key: Buffer.from(privateKey, 'base64'), format: 'der', type: 'pkcs8' })
+    ).toString('base64');
+    const update = {
+      version: String(version), filename: String(filename || ''), sha256: String(sha256).toLowerCase(),
+      size: Number(size || 0), notes: String(notes || ''),
+      rollout_percent: Math.min(100, Math.max(0, Number(rollout_percent === undefined ? 100 : rollout_percent))),
+      signature, created_at: new Date().toISOString()
+    };
+    await store.set('update:' + update.version, update);
+    await audit(req.company.user_id, 'UPDATE_PUBLISHED', update.version, `${update.filename} (${update.rollout_percent}%)`);
+    res.status(201).json(update);
+  });
+
+  app.get('/api/company/updates', companyAuth.requireCompany, async (req, res) => {
+    res.json((await store.list('update:')).map(r => r.value).reverse());
+  });
+
+  // ─── POS DEVICE ENDPOINTS (OUTBOUND POLLING) ────────────────────────────────
+
+  app.get('/api/pos/commands', requireDevice, async (req, res) => {
+    const installId = req.shop.install_id;
+    const all = (await store.list('cmd:')).map(r => r.value);
+    const pending = all.filter(c => c.install_id === installId && c.acked_at === null);
+    res.json({ commands: pending.map(c => ({ id: c.id, action: c.action, token: c.token })) });
+  });
+
+  app.post('/api/pos/commands/ack', requireDevice, async (req, res) => {
+    const installId = req.shop.install_id;
+    const acks = Array.isArray(req.body && req.body.acks) ? req.body.acks : [];
+    for (const a of acks) {
+      const key = `cmd:${String(a.id).padStart(10, '0')}`;
+      const cmd = await store.get(key, null);
+      if (!cmd || cmd.install_id !== installId) continue;
+      cmd.acked_at = new Date().toISOString();
+      cmd.ack_ok = !!a.ok;
+      cmd.ack_error = a.error || null;
+      await store.set(key, cmd);
+    }
+    req.shop.last_seen = new Date().toISOString();
+    req.shop.license_status = (req.body && req.body.license_status) || req.shop.license_status;
+    if (req.body && req.body.version) req.shop.version = String(req.body.version);
+    if (!req.shop.devices[req.deviceId]) req.shop.devices[req.deviceId] = { first_seen: new Date().toISOString() };
+    req.shop.devices[req.deviceId].last_seen = new Date().toISOString();
+    const publicKey = options.publicKey || process.env.POS_PUBLIC_KEY ||
+      (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'company-public.key.json'), 'utf8')).public_key_base64; } catch (e) { return ''; } })();
+    for (const a of acks) {
+      if (!a.ok) continue;
+      const cmd = await store.get(`cmd:${String(a.id).padStart(10, '0')}`, null);
+      if (!cmd || cmd.install_id !== installId) continue;
+      const parsed = publicKey ? verifyEntitlement(publicKey, cmd.token) : null;
+      if (parsed && (parsed.action === 'ACTIVATE' || parsed.action === 'RENEW')) {
+        req.shop.activated_until = parsed.valid_until;
+        req.shop.license_status = 'licensed';
+      }
+    }
+    await store.set('shop:' + installId, req.shop);
+    res.json({ ok: true, acked: acks.length, license_status: req.shop.license_status });
+  });
+
+  app.post('/api/pos/sync', requireDevice, async (req, res) => {
+    const events = Array.isArray(req.body && req.body.events) ? req.body.events : [];
+    let ackUpTo = 0;
+    for (const ev of events) {
+      if (!ev || !['sale', 'expense', 'expense_void', 'salary', 'salary_void'].includes(ev.event_type)) continue;
+      const id = await nextSeq('event');
+      await store.set(`event:${String(id).padStart(10, '0')}`, {
+        id,
+        install_id: req.shop.install_id,
+        branch_id: req.shop.branch_id,
+        event_type: ev.event_type,
+        payload: ev.payload || {},
+        local_id: ev.id || null,
+        created_at: ev.created_at || new Date().toISOString(),
+        received_at: new Date().toISOString()
+      });
+      ackUpTo = Math.max(ackUpTo, Number(ev.id || 0));
+    }
+    req.shop.last_seen = new Date().toISOString();
+    await store.set('shop:' + req.shop.install_id, req.shop);
+    res.json({ ok: true, ack_up_to: ackUpTo, received: events.length });
+  });
+
+  app.get('/api/pos/updates', requireDevice, async (req, res) => {
+    const updates = (await store.list('update:')).map(r => r.value).reverse();
+    const selected = updates.find(u => u.rollout_percent >= 100) || null;
+    res.json({ update: selected });
+  });
+
+  // Company dashboard (static HTML)
+  app.use(express.static(path.join(__dirname, 'public')));
+
+  return { app, store, companyAuth, issueCommand, audit };
+}
+
+if (require.main === module) {
+  createHub().then(({ app }) => {
+    app.listen(PORT, () => console.log(`Crown and Grove Hub listening on :${PORT}`));
+  }).catch(err => {
+    console.error('Hub startup failed:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = { createHub };

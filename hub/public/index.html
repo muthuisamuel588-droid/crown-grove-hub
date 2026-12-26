@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Crown and Grove — Company Control</title>
+<style>
+  :root{--bg:#0b1220;--card:#162033;--border:#2a3852;--text:#e5edf8;--muted:#94a3b8;--green:#10b981;--red:#ef4444;--amber:#f59e0b}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
+  .wrap{max-width:1180px;margin:0 auto;padding:24px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding-bottom:16px;margin-bottom:24px}
+  h1{font-size:20px;margin:0} h2{font-size:16px;margin:0 0 12px} .sub{color:var(--muted);font-size:12px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:20px;margin-bottom:20px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+  input,select{width:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);font-size:14px;margin-bottom:12px}
+  button{padding:9px 14px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);cursor:pointer;font-size:13px;font-weight:600}
+  button.primary{background:var(--green);border-color:var(--green);color:#032018}
+  button.danger{border-color:var(--red);color:var(--red)}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--border);vertical-align:top}
+  th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.05em}
+  .actions{display:flex;gap:6px;flex-wrap:wrap}
+  .badge{display:inline-block;padding:2px 8px;border-radius:12px;font-size:11px;font-weight:700}
+  .badge.licensed{background:rgba(16,185,129,.18);color:var(--green)}
+  .badge.awaiting_activation,.badge.expired{background:rgba(245,158,11,.18);color:var(--amber)}
+  .badge.suspended,.badge.revoked{background:rgba(239,68,68,.18);color:var(--red)}
+  .msg{padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:13px}
+  .msg.err{background:rgba(239,68,68,.15);color:#fca5a5}
+  .msg.ok{background:rgba(16,185,129,.15);color:#6ee7b7}
+  .tabs{display:flex;gap:8px;margin-bottom:16px;flex-wrap:wrap}
+  .tab.active{background:var(--green);color:#032018;border-color:var(--green)}
+  .panel{display:none} .panel.active{display:block}
+  code{font-size:12px;color:var(--muted);word-break:break-all}
+</style>
+</head>
+<body>
+<div class="wrap" id="app">Loading…</div>
+<script>
+const $ = s => document.querySelector(s);
+let token = localStorage.getItem('cg_hub_token') || '';
+let activeTab = 'shops';
+
+async function api(method, path, body) {
+  const headers = {'Content-Type':'application/json'};
+  if (token) headers['X-Company-Token'] = token;
+  const res = await fetch(path, {method, headers, body: body ? JSON.stringify(body) : undefined});
+  const data = await res.json().catch(()=>({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP '+res.status));
+  return data;
+}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function money(n){return 'KSh '+Number(n||0).toLocaleString('en-KE',{minimumFractionDigits:2,maximumFractionDigits:2});}
+function notice(msg,type){const el=$('#msg'); if(el){el.className='msg '+(type||'ok');el.textContent=msg;} }
+
+function loginScreen(){
+  $('#app').innerHTML = `<div style="max-width:420px;margin:60px auto;">
+    <h1>Crown and Grove</h1><p class="sub">Company Control — activation, licensing, updates and roll-up reports</p>
+    <div class="card" style="margin-top:24px;"><h2>Company ID + MFA</h2>
+      <div id="msg"></div>
+      <label class="sub">Company User ID</label><input id="uid" autocomplete="username">
+      <label class="sub">Password</label><input id="pw" type="password" autocomplete="current-password">
+      <label class="sub">6-digit authenticator code</label><input id="totp" inputmode="numeric" maxlength="6" placeholder="000000" autocomplete="one-time-code">
+      <button class="primary" style="width:100%" onclick="doLogin()">Sign In</button>
+      <p class="sub" style="margin-top:14px;">MFA is mandatory. Run <code>POST /api/company/setup</code> with your company ID and password once to enrol the authenticator app.</p>
+    </div></div>`;
+}
+async function doLogin(){
+  try{
+    const d = await api('POST','/api/company/login',{user_id:$('#uid').value.trim(),password:$('#pw').value,totp:$('#totp').value.trim()});
+    token = d.token; localStorage.setItem('cg_hub_token',token);
+    await dashboard();
+  }catch(e){notice(e.message,'err');}
+}
+
+async function dashboard(){
+  const [shops, ledger, audits, updates] = await Promise.all([
+    api('GET','/api/company/shops'), api('GET','/api/company/ledger'),
+    api('GET','/api/company/audit'), api('GET','/api/company/updates')
+  ]);
+  $('#app').innerHTML = `
+    <header><div><h1>Crown and Grove — Company Control</h1><div class="sub">Lorraine Traders ecosystem · activation authority &amp; roll-up reporting</div></div>
+      <button onclick="logout()">Sign Out</button></header>
+    <div id="msg"></div>
+    <div class="tabs">
+      <button class="tab ${activeTab==='shops'?'active':''}" onclick="switchTab('shops')">Shops &amp; Activation</button>
+      <button class="tab ${activeTab==='ledger'?'active':''}" onclick="switchTab('ledger')">Roll-up Ledger</button>
+      <button class="tab ${activeTab==='audit'?'active':''}" onclick="switchTab('audit')">Audit Log</button>
+      <button class="tab ${activeTab==='updates'?'active':''}" onclick="switchTab('updates')">Updates</button>
+    </div>
+    <div class="panel ${activeTab==='shops'?'active':''}" id="tab-shops">
+      <div class="card"><h2>Register a Shop Install ID</h2><p class="sub">The PC prints its Install ID (<code>Licence This PC.bat</code>). Only Crown and Grove registers and activates it.</p>
+        <div class="grid"><div><label class="sub">Install ID (16 hex)</label><input id="reg-id" placeholder="e.g. a1b2c3d4e5f60718"></div>
+        <div><label class="sub">Branch ID</label><input id="reg-branch" value="branch-1"></div>
+        <div><label class="sub">Branch Name</label><input id="reg-name" placeholder="Lorraine Traders - Branch 1"></div></div>
+        <button class="primary" onclick="registerShop()">Register Shop</button>
+      </div>
+      <div class="card"><h2>Shops (${shops.length})</h2>
+        ${shops.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Branch</th><th>Install ID</th><th>Status</th><th>Expires</th><th>Devices</th><th>Last Seen</th><th>Remote Actions</th></tr></thead><tbody>
+        ${shops.map(s=>`<tr>
+          <td><strong>${esc(s.branch_name)}</strong><br><code>${esc(s.branch_id)}</code></td>
+          <td><code>${esc(s.install_id)}</code></td>
+          <td><span class="badge ${esc(s.license_status)}">${esc(s.license_status)}</span></td>
+          <td>${s.activated_until?esc(s.activated_until.slice(0,10)):'-'}</td>
+          <td>${Object.keys(s.devices||{}).map(esc).join('<br>')||'-'}</td>
+          <td>${s.last_seen?esc(s.last_seen.replace('T',' ').slice(0,19)):'never'}</td>
+          <td><div class="actions">
+            <button class="primary" onclick="cmd('${esc(s.install_id)}','activate')">Activate 30d</button>
+            <button onclick="cmd('${esc(s.install_id)}','renew')">Renew 30d</button>
+            <button onclick="cmd('${esc(s.install_id)}','pairapk')">Pair APK</button>
+            <button onclick="cmd('${esc(s.install_id)}','suspend')">Suspend</button>
+            <button class="danger" onclick="cmd('${esc(s.install_id)}','revoke')">Revoke</button>
+          </div></td></tr>`).join('')}
+        </tbody></table></div>` : '<p class="sub">No shops registered yet.</p>'}
+      </div>
+    </div>
+    <div class="panel ${activeTab==='ledger'?'active':''}" id="tab-ledger">
+      <div class="card"><h2>Totals (all branches)</h2><div class="grid">
+        <div><div class="sub">Sales</div><strong style="font-size:20px">${money(ledger.totals.sales)}</strong></div>
+        <div><div class="sub">Cash</div><strong style="font-size:20px">${money(ledger.totals.cash)}</strong></div>
+        <div><div class="sub">M-Pesa</div><strong style="font-size:20px">${money(ledger.totals.mpesa)}</strong></div>
+        <div><div class="sub">Expenses</div><strong style="font-size:20px">${money(ledger.totals.expenses)}</strong></div>
+        <div><div class="sub">Salaries</div><strong style="font-size:20px">${money(ledger.totals.salaries)}</strong></div>
+        <div><div class="sub">Profit</div><strong style="font-size:20px;color:var(--green)">${money(ledger.totals.profit)}</strong></div>
+      </div></div>
+      <div class="card"><h2>By Branch</h2><div style="overflow-x:auto"><table><thead><tr><th>Branch</th><th>Sales</th><th>Cash</th><th>M-Pesa</th><th>Expenses</th><th>Salaries</th><th>Profit</th><th>Events</th></tr></thead><tbody>
+        ${ledger.branches.map(b=>`<tr><td><strong>${esc(b.branch_name)}</strong><br><code>${esc(b.branch_id)}</code></td><td>${money(b.sales)}</td><td>${money(b.cash)}</td><td>${money(b.mpesa)}</td><td>${money(b.expenses)}</td><td>${money(b.salaries)}</td><td style="color:var(--green)">${money(b.profit)}</td><td>${b.event_count}</td></tr>`).join('')}
+      </tbody></table></div></div>
+    </div>
+    <div class="panel ${activeTab==='audit'?'active':''}" id="tab-audit">
+      <div class="card"><h2>Audit Log</h2><div style="overflow-x:auto"><table><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Target</th><th>Detail</th></tr></thead><tbody>
+        ${audits.map(a=>`<tr><td>${esc(a.created_at.replace('T',' ').slice(0,19))}</td><td>${esc(a.actor)}</td><td>${esc(a.action)}</td><td><code>${esc(a.target)}</code></td><td>${esc(a.detail)}</td></tr>`).join('')}
+      </tbody></table></div></div>
+    </div>
+    <div class="panel ${activeTab==='updates'?'active':''}" id="tab-updates">
+      <div class="card"><h2>Publish Signed Update</h2>
+        <div class="grid"><div><label class="sub">Version</label><input id="up-version" placeholder="2.0.1"></div>
+        <div><label class="sub">Package filename</label><input id="up-file" placeholder="pos-update-2.0.1.zip"></div>
+        <div><label class="sub">SHA256</label><input id="up-sha" placeholder="64 hex characters"></div>
+        <div><label class="sub">Size (bytes)</label><input id="up-size" type="number"></div>
+        <div><label class="sub">Rollout %</label><input id="up-rollout" type="number" value="10"></div></div>
+        <label class="sub">Release notes</label><input id="up-notes">
+        <button class="primary" onclick="publishUpdate()">Sign &amp; Publish</button>
+      </div>
+      <div class="card"><h2>Published Manifests (${updates.length})</h2><div style="overflow-x:auto"><table><thead><tr><th>Version</th><th>File</th><th>SHA256</th><th>Rollout</th><th>When</th></tr></thead><tbody>
+        ${updates.map(u=>`<tr><td>${esc(u.version)}</td><td>${esc(u.filename)}</td><td><code>${esc(u.sha256)}</code></td><td>${u.rollout_percent}%</td><td>${esc(u.created_at.slice(0,19))}</td></tr>`).join('')}
+      </tbody></table></div></div>
+    </div>`;
+}
+function switchTab(tab){activeTab=tab; dashboard().catch(e=>notice(e.message,'err'));}
+function logout(){token='';localStorage.removeItem('cg_hub_token');loginScreen();}
+async function registerShop(){
+  try{await api('POST','/api/company/shops',{install_id:$('#reg-id').value.trim(),branch_id:$('#reg-branch').value.trim(),branch_name:$('#reg-name').value.trim()});notice('Shop registered');await dashboard();}catch(e){notice(e.message,'err');}
+}
+async function cmd(installId,action){
+  if(!confirm('Send '+action.toUpperCase()+' to Install ID '+installId+'?'))return;
+  try{await api('POST',`/api/company/shops/${installId}/${action}`,{});notice(action.toUpperCase()+' queued for '+installId);await dashboard();}catch(e){notice(e.message,'err');}
+}
+async function publishUpdate(){
+  try{await api('POST','/api/company/updates',{version:$('#up-version').value.trim(),filename:$('#up-file').value.trim(),sha256:$('#up-sha').value.trim(),size:Number($('#up-size').value),rollout_percent:Number($('#up-rollout').value),notes:$('#up-notes').value});notice('Signed update published');await dashboard();}catch(e){notice(e.message,'err');}
+}
+if(token) dashboard().catch(()=>{token='';localStorage.removeItem('cg_hub_token');loginScreen();});
+else loginScreen();
+</script>
+</body>
+</html>

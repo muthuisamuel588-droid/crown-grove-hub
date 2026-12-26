@@ -1,0 +1,8 @@
+node_modules/
+.env*
+hub/data/
+company-private.key.json
+company-credentials.local.json
+*.local.json
+*.log
+
