@@ -36,7 +36,8 @@ and Grove Ed25519 private key and bound to one shop's Install ID.
 1. Shop PC prints its Install ID (`Licence This PC.bat`, or `GET /api/license`).
 2. Crown and Grove registers that Install ID in the hub under its branch.
    Registration returns the device's `hub_token`, deployed to the shop remotely
-   by the company maintenance agent (or via `POS_HUB_URL` / `POS_HUB_TOKEN`).
+   by the company maintenance agent in `cloud-config.json` beside `server.js`
+   (or via `POS_HUB_URL` / `POS_HUB_TOKEN`).
 3. Company clicks **Activate 30d** (or calls
    `POST /api/company/shops/:installId/activate`). The hub signs a command bound
    to that Install ID.
