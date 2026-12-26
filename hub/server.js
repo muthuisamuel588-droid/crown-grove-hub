@@ -15,6 +15,7 @@ const fs = require('fs');
 const { signEntitlement, verifyEntitlement, ACTIONS } = require('../activation');
 const { createStore } = require('./store');
 const { createCompanyAuth } = require('./company-auth');
+const { isEmailResetConfigured, sendResetCodeEmail } = require('../reset-email');
 
 const PORT = process.env.PORT || 4100;
 const COMPANY_KEY_FILE = process.env.COMPANY_PRIVATE_KEY_FILE || path.join(__dirname, '..', 'company-private.key.json');
@@ -30,6 +31,7 @@ async function createHub(options = {}) {
   const store = options.store || createStore(options);
   const companyAuth = options.companyAuth || createCompanyAuth(store);
   const privateKey = options.privateKey || loadCompanyPrivateKey();
+  const sendResetEmail = options.sendResetEmail || sendResetCodeEmail;
   await store.init();
 
   const app = express();
@@ -124,6 +126,39 @@ async function createHub(options = {}) {
     if (!session) return res.status(401).json({ error: 'Invalid company ID, email or password' });
     await audit(session.user_id, 'COMPANY_LOGIN', 'hub', 'password verified');
     res.json(session);
+  });
+
+  app.post('/api/company/forgot-password', async (req, res) => {
+    const { user_id } = req.body || {};
+    const companyEmail = process.env.COMPANY_EMAIL || '';
+    if (user_id !== undefined && user_id !== null && String(user_id).trim()) {
+      const resolved = resolveCompanyUserId(user_id);
+      if (!resolved) return res.json({ ok: true, online: false });
+    }
+    if (!companyEmail || !isEmailResetConfigured()) {
+      return res.json({ ok: true, online: false });
+    }
+    const issued = await companyAuth.issueResetCode();
+    if (!issued.ok) return res.status(429).json({ error: issued.error });
+    try {
+      await sendResetEmail({ to: companyEmail, code: issued.code, username: process.env.COMPANY_USER_ID || 'crownandgrove', expiresMinutes: 10 });
+      res.json({ ok: true, online: true });
+    } catch (e) {
+      console.error('Hub password reset email failed:', e.message);
+      res.status(502).json({ error: 'Could not send reset email — check SMTP configuration' });
+    }
+  });
+
+  app.post('/api/company/reset-password', async (req, res) => {
+    const { code, password } = req.body || {};
+    if (typeof code !== 'string' || !/^\d{6}$/.test(code.trim()) ||
+        typeof password !== 'string' || password.length < 8 || password.length > 1024) {
+      return res.status(400).json({ error: '6-digit code and a new password (8+ characters) are required' });
+    }
+    const result = await companyAuth.redeemResetCode(code, password);
+    if (!result.ok) return res.status(400).json({ error: 'Invalid or expired reset code' });
+    await audit('company', 'COMPANY_PASSWORD_RESET', 'hub', 'password reset via emailed code');
+    res.json({ ok: true });
   });
 
   // ─── COMPANY: SHOPS & ACTIVATION ────────────────────────────────────────────

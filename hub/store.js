@@ -44,6 +44,10 @@ function createStore(options = {}) {
         const res = await pool.query('SELECT key, value FROM hub_kv WHERE key LIKE $1 ORDER BY key', [prefix + '%']);
         return res.rows.map(r => ({ key: r.key, value: r.value }));
       },
+      async delete(key) {
+        await init();
+        await pool.query('DELETE FROM hub_kv WHERE key = $1', [key]);
+      },
       async close() { await pool.end(); }
     };
   }
@@ -80,6 +84,10 @@ function createStore(options = {}) {
         .filter(([k]) => k.startsWith(prefix))
         .sort((a, b) => a[0].localeCompare(b[0]))
         .map(([key, value]) => ({ key, value }));
+    },
+    async delete(key) {
+      delete load()[key];
+      flush();
     },
     async close() {}
   };

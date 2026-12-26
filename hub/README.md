@@ -36,8 +36,12 @@ and Grove Ed25519 private key and bound to one shop's Install ID.
    `company-private.key.json` secret; put `company-public.key.json` with the POS
    installs. Never commit the private key.
 2. Set `DATABASE_URL`, `COMPANY_USER_ID`, `COMPANY_EMAIL`, `COMPANY_PASSWORD`
-   and `COMPANY_PRIVATE_KEY` in Render's environment variables.
-3. Open the hub URL: sign in with the company ID or email + password.
+   and `COMPANY_PRIVATE_KEY` in Render's environment variables. Optionally set
+   `COMPANY_RESET_MAIL_PASSWORD` (Gmail App Password for `COMPANY_EMAIL`) to
+   enable the *Forgot password?* emailed 6-digit code flow.
+3. Open the hub URL: sign in with the company ID or email + password
+   (no TOTP/MFA). If the password is lost, use *Forgot password?* when email
+   reset is configured, or change `COMPANY_PASSWORD` in Render.
 
 ## Remote activation deployment
 
@@ -71,6 +75,8 @@ never leave a branch.
 |---|---|---|
 | `POST /api/company/setup` | company ID or email + password | Verify credentials / setup info |
 | `POST /api/company/login` | ID or email + password | Company session |
+| `POST /api/company/forgot-password` | public | Email a 6-digit reset code to `COMPANY_EMAIL` |
+| `POST /api/company/reset-password` | 6-digit code + new password | Redeem code and update company password |
 | `GET/POST /api/company/shops` | company | Shop registry |
 | `POST /api/company/shops/:id/{activate,renew,suspend,revoke,pairapk}` | company | Sign and queue command |
 | `GET /api/company/ledger` | company | Roll-up by branch |

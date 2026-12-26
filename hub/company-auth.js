@@ -1,11 +1,16 @@
 // Company ID authentication for Crown and Grove staff.
 // Username or email + password. No MFA / TOTP required.
+// Online password reset uses a 6-digit code emailed to COMPANY_EMAIL.
 
 const crypto = require('crypto');
 const { hashPassword, verifyPassword } = require('../auth');
 
+const RESET_TTL_MS = 10 * 60 * 1000;
+const RESET_COOLDOWN_MS = 60 * 1000;
+
 function createCompanyAuth(store) {
   const userId = process.env.COMPANY_USER_ID || 'crownandgrove';
+
   async function loadConfig() {
     let cfg = await store.get('company_auth', null);
     if (!cfg) {
@@ -26,9 +31,18 @@ function createCompanyAuth(store) {
       };
       await store.set('company_auth', cfg);
     }
-    // Environment overrides always win on Render.
-    if (process.env.COMPANY_PASSWORD) cfg.password_hash = hashPassword(process.env.COMPANY_PASSWORD);
     if (process.env.COMPANY_USER_ID) cfg.user_id = process.env.COMPANY_USER_ID;
+
+    // An env var change on Render always wins. But an emailed password reset
+    // must survive an instance restart, so only apply COMPANY_PASSWORD when it
+    // differs from the last env value we saw (or on first boot).
+    const envPw = process.env.COMPANY_PASSWORD;
+    if (envPw && (!cfg.env_password_hash || !verifyPassword(envPw, cfg.env_password_hash).valid)) {
+      cfg.env_password_hash = hashPassword(envPw);
+      cfg.password_hash = cfg.env_password_hash;
+      cfg.password_source = 'env';
+      await store.set('company_auth', cfg);
+    }
     return cfg;
   }
 
@@ -91,7 +105,44 @@ function createCompanyAuth(store) {
     };
   }
 
-  return { login, requireCompany, setupInfo };
+  // ─── ONLINE EMAILED PASSWORD RESET ───────────────────────────────────────────
+
+  async function issueResetCode() {
+    const prior = await store.get('company_reset', null);
+    if (prior && prior.requested_at && Date.now() - prior.requested_at < RESET_COOLDOWN_MS) {
+      return { ok: false, error: 'Please wait a minute before requesting another code' };
+    }
+    const code = String(crypto.randomInt(100000, 1000000));
+    await store.set('company_reset', {
+      code_hash: hashPassword(code),
+      requested_at: Date.now(),
+      expires_at: Date.now() + RESET_TTL_MS,
+      attempts: 0
+    });
+    return { ok: true, code };
+  }
+
+  async function redeemResetCode(code, newPassword) {
+    const rec = await store.get('company_reset', null);
+    if (!rec || rec.expires_at <= Date.now() || rec.attempts >= 5 ||
+        !verifyPassword(String(code || '').trim(), rec.code_hash).valid) {
+      if (rec) {
+        rec.attempts = (rec.attempts || 0) + 1;
+        await store.set('company_reset', rec);
+      }
+      return { ok: false };
+    }
+    const cfg = await loadConfig();
+    cfg.password_hash = hashPassword(newPassword);
+    cfg.password_source = 'store';
+    await store.set('company_auth', cfg);
+    await store.delete('company_reset');
+    sessions.clear();
+    attempts.clear();
+    return { ok: true };
+  }
+
+  return { login, requireCompany, setupInfo, issueResetCode, redeemResetCode };
 }
 
 module.exports = { createCompanyAuth };
