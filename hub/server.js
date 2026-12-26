@@ -1,7 +1,7 @@
 // Crown and Grove Hub (Render Web Service + Managed PostgreSQL).
 //
 // This is the company-controlled side of the Lorraine Traders POS ecosystem:
-//  - Company ID + MFA (TOTP) for every activation, renewal, suspension,
+//  - Company ID (or email) + password for every activation, renewal, suspension,
 //    revocation, APK pairing, update release and maintenance action.
 //  - Signed, Install-ID-bound activation commands delivered by outbound polling.
 //  - Append-only roll-up ledger (sales, expenses, salaries, profit) under each
@@ -91,16 +91,38 @@ async function createHub(options = {}) {
     res.json({ ok: true, service: 'crown-grove-hub', backend: store.backend, time: new Date().toISOString() });
   });
 
+  function resolveCompanyUserId(user_id) {
+    const clean = String(user_id || '').trim();
+    if (!clean) return '';
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (emailPattern.test(clean)) {
+      const companyEmail = process.env.COMPANY_EMAIL || '';
+      if (!companyEmail || clean.toLowerCase() !== companyEmail.toLowerCase()) return '';
+      return process.env.COMPANY_USER_ID || 'crownandgrove';
+    }
+    return clean;
+  }
+
   app.post('/api/company/setup', async (req, res) => {
-    const info = await companyAuth.setupInfo(req.body && req.body.user_id, req.body && req.body.password);
+    const body = req.body || {};
+    const info = await companyAuth.setupInfo(resolveCompanyUserId(body.user_id), body.password);
     if (!info) return res.status(401).json({ error: 'Invalid company ID or password' });
     res.json(info);
   });
 
   app.post('/api/company/login', async (req, res) => {
-    const session = await companyAuth.login(req.body && req.body.user_id, req.body && req.body.password, req.body && req.body.totp);
-    if (!session) return res.status(401).json({ error: 'Invalid company ID, password or MFA code' });
-    await audit(session.user_id, 'COMPANY_LOGIN', 'hub', 'MFA verified');
+    const { user_id, password } = req.body || {};
+    if (typeof user_id !== 'string' || !user_id.trim() || !password) {
+      return res.status(400).json({ error: 'Company ID or email and password required' });
+    }
+    // Accept username or email (case-insensitive for email)
+    const cfgUserId = resolveCompanyUserId(user_id);
+    if (!cfgUserId) {
+      return res.status(401).json({ error: 'Invalid company ID, email or password' });
+    }
+    const session = await companyAuth.login(cfgUserId, password);
+    if (!session) return res.status(401).json({ error: 'Invalid company ID, email or password' });
+    await audit(session.user_id, 'COMPANY_LOGIN', 'hub', 'password verified');
     res.json(session);
   });
 

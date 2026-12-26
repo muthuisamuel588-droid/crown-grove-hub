@@ -22,7 +22,7 @@ The hub creates its `public.hub_kv` table on first boot. SSL is required.
 
 | Role | What they can do |
 |---|---|
-| **Crown and Grove** (company ID + TOTP MFA) | Register Install IDs, activate / renew (30 days) / suspend / revoke, pair or revoke APKs, publish signed updates, view roll-up reports and audit log |
+| **Crown and Grove** (company ID + password) | Register Install IDs, activate / renew (30 days) / suspend / revoke, pair or revoke APKs, publish signed updates, view roll-up reports and audit log |
 | **Lorraine Traders owner** | Staff assignment and per-shop permissions, switch between the two shops, view reports, approve maintenance |
 | **Staff** | Only the actions allowed in their assigned shop(s) |
 
@@ -35,14 +35,9 @@ and Grove Ed25519 private key and bound to one shop's Install ID.
 1. On the company machine run `node company-keygen.js` once. Keep
    `company-private.key.json` secret; put `company-public.key.json` with the POS
    installs. Never commit the private key.
-2. Get the MFA enrolment URI by calling `POST /api/company/setup` with your
-   company ID and password (or generate one with
-   `node -e "console.log(require('./hub/company-auth').generateTotpSecret())"`) and
-   enrol it in an authenticator app. This endpoint is password-protected so the
-   TOTP secret is never exposed publicly.
-3. Set `COMPANY_USER_ID`, `COMPANY_PASSWORD`, `COMPANY_TOTP_SECRET` and
-   `COMPANY_PRIVATE_KEY` in Render's environment variables.
-4. Open the hub URL: company ID + password + 6-digit MFA code.
+2. Set `DATABASE_URL`, `COMPANY_USER_ID`, `COMPANY_EMAIL`, `COMPANY_PASSWORD`
+   and `COMPANY_PRIVATE_KEY` in Render's environment variables.
+3. Open the hub URL: sign in with the company ID or email + password.
 
 ## Remote activation deployment
 
@@ -74,8 +69,8 @@ never leave a branch.
 
 | Endpoint | Auth | Purpose |
 |---|---|---|
-| `POST /api/company/setup` | company ID + password | MFA enrolment URI |
-| `POST /api/company/login` | ID + password + TOTP | Company session |
+| `POST /api/company/setup` | company ID or email + password | Verify credentials / setup info |
+| `POST /api/company/login` | ID or email + password | Company session |
 | `GET/POST /api/company/shops` | company | Shop registry |
 | `POST /api/company/shops/:id/{activate,renew,suspend,revoke,pairapk}` | company | Sign and queue command |
 | `GET /api/company/ledger` | company | Roll-up by branch |
