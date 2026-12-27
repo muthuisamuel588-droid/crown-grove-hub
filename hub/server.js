@@ -12,6 +12,7 @@ const express = require('express');
 const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
+const { WebSocketServer } = require('ws');
 const { signEntitlement, verifyEntitlement, ACTIONS } = require('../activation');
 const { createStore } = require('./store');
 const { createCompanyAuth } = require('./company-auth');
@@ -502,15 +503,109 @@ async function createHub(options = {}) {
     }
   });
 
+  // ── APK ANYWHERE-ACCESS RELAY ─────────────────────────────────────────────
+  // Each shop POS keeps ONE outbound WebSocket to the hub (see relay.js on
+  // the POS). When the paired Android app is used remotely, it calls
+  // /r/<branch_id>/api/... here; the request is piped into that shop's
+  // socket and executed by the POS itself on its own loopback, with the
+  // caller's own session token. The hub relays bytes only: it never runs
+  // shop logic, and all auth, permissions and licence rules stay on the POS.
+  const wss = new WebSocketServer({ noServer: true });
+  const relays = new Map();   // branch_id -> connected POS socket
+  const pending = new Map();  // relay request id -> { res, timer }
+
+  async function verifyRelayDevice(installId, token) {
+    if (!installId || !token) return null;
+    const shop = await store.get('shop:' + String(installId));
+    if (!shop || shop.hub_token !== token) return null;
+    return shop;
+  }
+
+  // Attach to a real HTTP server: routes WebSocket upgrades for the relay.
+  function attachRelayServer(server) {
+    server.on('upgrade', (req, socket, head) => {
+      let url;
+      try { url = new URL(req.url, 'http://localhost'); } catch (e) { socket.destroy(); return; }
+      if (url.pathname !== '/api/pos/relay') { socket.destroy(); return; }
+      verifyRelayDevice(url.searchParams.get('install_id'), url.searchParams.get('token')).then(shop => {
+        if (!shop) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          relays.set(shop.branch_id, ws);
+          try { ws.send(JSON.stringify({ v: 1, type: 'hello', branch_id: shop.branch_id })); } catch (e) {}
+          ws.on('close', () => { if (relays.get(shop.branch_id) === ws) relays.delete(shop.branch_id); });
+          ws.on('error', () => {});
+          ws.on('message', (data) => {
+            let msg = null;
+            try { msg = JSON.parse(data.toString()); } catch (e) { return; }
+            if (!msg || !msg.id) return;
+            const waiter = pending.get(msg.id);
+            if (!waiter) return;
+            clearTimeout(waiter.timer);
+            pending.delete(msg.id);
+            waiter.res.status(Number(msg.status) || 502)
+              .set('Content-Type', 'application/json; charset=utf-8')
+              .send(typeof msg.body === 'string' ? msg.body : JSON.stringify(msg.body === undefined ? null : msg.body));
+          });
+        });
+      }).catch(() => socket.destroy());
+    });
+  }
+
+  app.all('/r/:branchId/api/*', (req, res) => {
+    // The Android webview runs on https://localhost, so relay calls are
+    // cross-origin: answer CORS for it.
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Auth-Token, Authorization');
+    res.setHeader('Access-Control-Max-Age', '600');
+    if (req.method === 'OPTIONS') return res.status(204).end();
+
+    const ws = relays.get(String(req.params.branchId || ''));
+    if (!ws || ws.readyState !== 1) {
+      return res.status(503).json({ error: 'That shop is not connected to the hub right now' });
+    }
+    const id = crypto.randomUUID();
+    const envelope = {
+      v: 1,
+      id,
+      method: req.method,
+      path: '/api/' + String(req.params[0] || ''),
+      headers: {
+        'content-type': req.headers['content-type'] || 'application/json',
+        'x-auth-token': req.headers['x-auth-token'] || ''
+      }
+    };
+    if (!['GET', 'HEAD'].includes(req.method)) envelope.body = JSON.stringify(req.body || {});
+    const timer = setTimeout(() => {
+      if (pending.delete(id)) res.status(504).json({ error: 'The shop POS did not answer in time' });
+    }, 30000);
+    pending.set(id, { res, timer });
+    try {
+      ws.send(JSON.stringify(envelope));
+    } catch (e) {
+      clearTimeout(timer);
+      pending.delete(id);
+      res.status(502).json({ error: 'Relay delivery failed' });
+    }
+  });
+
   // Company dashboard (static HTML)
   app.use(express.static(path.join(__dirname, 'public')));
 
-  return { app, store, companyAuth, issueCommand, audit };
+  return { app, store, companyAuth, issueCommand, audit, attachRelayServer, relays };
 }
 
 if (require.main === module) {
-  createHub().then(({ app }) => {
-    app.listen(PORT, () => console.log(`Crown and Grove Hub listening on :${PORT}`));
+  const http = require('http');
+  createHub().then(({ app, attachRelayServer }) => {
+    const server = http.createServer(app);
+    attachRelayServer(server);
+    server.listen(PORT, () => console.log(`Crown and Grove Hub listening on :${PORT} (relay enabled)`));
   }).catch(err => {
     console.error('Hub startup failed:', err);
     process.exit(1);
