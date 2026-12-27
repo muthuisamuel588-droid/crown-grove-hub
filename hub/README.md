@@ -89,4 +89,7 @@ never leave a branch.
 | `GET /api/pos/commands` | device token | Outbound command poll |
 | `POST /api/pos/commands/ack` | device token | Acknowledge commands, report status |
 | `POST /api/pos/sync` | device token | Push roll-up events |
+| `GET /api/pos/shops` | device token | Branch identity only (no Install IDs or LAN URLs) |
+| `POST /api/pos/switch-ticket` | device token | Issue single-use switch ticket; returns target URL at switch time |
+| `POST /api/pos/switch-ticket/redeem` | device token | Redeem switch ticket on target shop |
 | `GET /api/pos/updates` | device token | Check signed updates |

@@ -438,11 +438,12 @@ async function createHub(options = {}) {
   const SWITCH_TICKET_TTL_MS = 2 * 60 * 1000;
 
   app.get('/api/pos/shops', requireDevice, async (req, res) => {
+    // Only branch identity is shared between shops. Install IDs and LAN
+    // addresses stay private and are supplied by the hub only when an actual
+    // switch ticket is issued.
     const shops = (await store.list('shop:')).map(r => r.value).map(s => ({
-      install_id: s.install_id,
       branch_id: s.branch_id,
       branch_name: s.branch_name,
-      lan_url: s.lan_url || null,
       license_status: s.license_status || 'awaiting_activation'
     }));
     res.json({ shops });
