@@ -71,7 +71,10 @@ async function createHub(options = {}) {
       ack_error: null
     };
     await store.set(`cmd:${String(seq).padStart(10, '0')}`, cmd);
-    await audit(actor, action, installId, extra.device_id ? `device=${extra.device_id}` : '30-day entitlement');
+    const entitlementDetail = extra.valid_until
+      ? `until ${String(extra.valid_until).slice(0, 10)}`
+      : `${Number(extra.days) || 30}-day entitlement`;
+    await audit(actor, action, installId, extra.device_id ? `device=${extra.device_id}` : entitlementDetail);
     return cmd;
   }
 
@@ -233,9 +236,23 @@ async function createHub(options = {}) {
         const extra = {};
         if (req.body && req.body.device_id) extra.device_id = String(req.body.device_id);
         if (req.body && req.body.days) extra.days = Number(req.body.days);
+        if ((action === 'ACTIVATE' || action === 'RENEW') && req.body && (req.body.valid_until || req.body.date)) {
+          const raw = String(req.body.valid_until || req.body.date).trim();
+          // A plain date (YYYY-MM-DD) means the licence is valid through the end of that UTC day.
+          const parsed = /^\d{4}-\d{2}-\d{2}$/.test(raw)
+            ? new Date(raw + 'T23:59:59.999Z')
+            : new Date(raw);
+          if (!raw || isNaN(parsed.getTime())) throw new Error('Invalid activation expiry date');
+          if (parsed.getTime() <= Date.now()) throw new Error('Activation expiry date must be in the future');
+          extra.valid_until = parsed.toISOString();
+          delete extra.days;
+        }
         if (action === 'PAIR_APK' && !extra.device_id) extra.device_id = 'apk-' + crypto.randomBytes(4).toString('hex');
         const cmd = await issueCommand(req.params.installId, action, extra, req.company.user_id);
-        res.status(201).json({ ok: true, command_id: cmd.id, action, token: cmd.token });
+        const validUntil = (action === 'ACTIVATE' || action === 'RENEW')
+          ? (extra.valid_until || new Date(Date.now() + (Number(extra.days) || 30) * 86400000).toISOString())
+          : null;
+        res.status(201).json({ ok: true, command_id: cmd.id, action, token: cmd.token, valid_until: validUntil });
       } catch (e) {
         res.status(400).json({ error: e.message });
       }

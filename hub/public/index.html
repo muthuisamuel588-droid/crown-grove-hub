@@ -53,6 +53,11 @@ async function api(method, path, body) {
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function money(n){return 'KSh '+Number(n||0).toLocaleString('en-KE',{minimumFractionDigits:2,maximumFractionDigits:2});}
 function notice(msg,type){const el=$('#msg'); if(el){el.className='msg '+(type||'ok');el.textContent=msg;} }
+function defaultExpiryDate(){
+  const d=new Date(Date.now()+30*86400000);
+  const p=n=>String(n).padStart(2,'0');
+  return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate());
+}
 
 function loginScreen(prefill, okMsg){
   $('#app').innerHTML = `<div style="max-width:420px;margin:60px auto;">
@@ -147,8 +152,9 @@ async function dashboard(){
           <td>${Object.keys(s.devices||{}).map(esc).join('<br>')||'-'}</td>
           <td>${s.last_seen?esc(s.last_seen.replace('T',' ').slice(0,19)):'never'}</td>
           <td><div class="actions">
-            <button class="primary" onclick="cmd('${esc(s.install_id)}','activate')">Activate 30d</button>
-            <button onclick="cmd('${esc(s.install_id)}','renew')">Renew 30d</button>
+            <input type="date" id="exp-${esc(s.install_id)}" value="${defaultExpiryDate()}" title="Licence expiry date for Activate / Renew" style="width:auto;margin:0;padding:6px 8px;font-size:12px;">
+            <button class="primary" onclick="cmd('${esc(s.install_id)}','activate')">Activate to date</button>
+            <button onclick="cmd('${esc(s.install_id)}','renew')">Renew to date</button>
             <button onclick="cmd('${esc(s.install_id)}','pairapk')">Pair APK</button>
             <button onclick="cmd('${esc(s.install_id)}','suspend')">Suspend</button>
             <button class="danger" onclick="cmd('${esc(s.install_id)}','revoke')">Revoke</button>
@@ -195,8 +201,17 @@ async function registerShop(){
   try{await api('POST','/api/company/shops',{install_id:$('#reg-id').value.trim(),branch_id:$('#reg-branch').value.trim(),branch_name:$('#reg-name').value.trim()});notice('Shop registered');await dashboard();}catch(e){notice(e.message,'err');}
 }
 async function cmd(installId,action){
-  if(!confirm('Send '+action.toUpperCase()+' to Install ID '+installId+'?'))return;
-  try{await api('POST',`/api/company/shops/${installId}/${action}`,{});notice(action.toUpperCase()+' queued for '+installId);await dashboard();}catch(e){notice(e.message,'err');}
+  const isLicence=action==='activate'||action==='renew';
+  const expiryEl=document.getElementById('exp-'+installId);
+  const expiryDate=isLicence&&expiryEl?expiryEl.value:'';
+  if(isLicence&&!expiryDate)return notice('Choose an expiry date first','err');
+  const label=isLicence?(action==='activate'?'ACTIVATE':'RENEW')+' until '+expiryDate:action.toUpperCase();
+  if(!confirm('Send '+label+' to Install ID '+installId+'?'))return;
+  try{
+    await api('POST',`/api/company/shops/${installId}/${action}`,isLicence?{valid_until:expiryDate}:{});
+    notice(label+' queued for '+installId);
+    await dashboard();
+  }catch(e){notice(e.message,'err');}
 }
 async function publishUpdate(){
   try{await api('POST','/api/company/updates',{version:$('#up-version').value.trim(),filename:$('#up-file').value.trim(),sha256:$('#up-sha').value.trim(),size:Number($('#up-size').value),rollout_percent:Number($('#up-rollout').value),notes:$('#up-notes').value});notice('Signed update published');await dashboard();}catch(e){notice(e.message,'err');}

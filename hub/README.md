@@ -22,7 +22,7 @@ The hub creates its `public.hub_kv` table on first boot. SSL is required.
 
 | Role | What they can do |
 |---|---|
-| **Crown and Grove** (company ID + password) | Register Install IDs, activate / renew (30 days) / suspend / revoke, pair or revoke APKs, publish signed updates, view roll-up reports and audit log |
+| **Crown and Grove** (company ID + password) | Register Install IDs, activate / renew to a chosen expiry date / suspend / revoke, pair or revoke APKs, publish signed updates, view roll-up reports and audit log |
 | **Lorraine Traders owner** | Staff assignment and per-shop permissions, switch between the two shops, view reports, approve maintenance |
 | **Staff** | Only the actions allowed in their assigned shop(s) |
 
@@ -50,8 +50,12 @@ and Grove Ed25519 private key and bound to one shop's Install ID.
    Registration returns the device's `hub_token`, deployed to the shop remotely
    by the company maintenance agent in `cloud-config.json` beside `server.js`
    (or via `POS_HUB_URL` / `POS_HUB_TOKEN`).
-3. Company clicks **Activate 30d** (or calls
-   `POST /api/company/shops/:installId/activate`). The hub signs a command bound
+3. Company picks an expiry date beside the shop and clicks **Activate to date**
+   (or calls `POST /api/company/shops/:installId/activate` with
+   `{ "valid_until": "YYYY-MM-DD" }`, or `{ "days": 30 }` for the old rolling
+   period). A plain date is valid through 23:59:59 UTC that day and must be in
+   the future. **Renew to date** uses the same date field and
+   `POST /api/company/shops/:installId/renew`. The hub signs a command bound
    to that Install ID.
 4. The shop PC and paired APK poll `GET /api/pos/commands` every 45 seconds,
    verify the Crown and Grove signature, apply the entitlement, and send back
@@ -78,7 +82,7 @@ never leave a branch.
 | `POST /api/company/forgot-password` | public | Email a 6-digit reset code to `COMPANY_EMAIL` |
 | `POST /api/company/reset-password` | 6-digit code + new password | Redeem code and update company password |
 | `GET/POST /api/company/shops` | company | Shop registry |
-| `POST /api/company/shops/:id/{activate,renew,suspend,revoke,pairapk}` | company | Sign and queue command |
+| `POST /api/company/shops/:id/{activate,renew,suspend,revoke,pairapk}` | company | Sign and queue command (`activate`/`renew` accept `valid_until` date or `days`) |
 | `GET /api/company/ledger` | company | Roll-up by branch |
 | `GET /api/company/audit` | company | Audit log |
 | `POST /api/company/updates` | company | Publish signed update manifest |
